@@ -98,7 +98,7 @@ static usbd_respond usb_setconf(usbd_device *dev, uint8_t cfg) {
         usbd_ep_write(dev, USB_HID_TX_EP, 0, 0);
         usbd_ep_config(dev, USB_CDC_RX_EP, USB_EPTYPE_BULK /*| USB_EPTYPE_DBLBUF*/, USB_EPD_SIZE);
         usbd_ep_config(dev, USB_CDC_TX_EP, USB_EPTYPE_BULK /*| USB_EPTYPE_DBLBUF*/, USB_EPD_SIZE);
-        usbd_ep_config(dev, USB_CDC_SB_EP, USB_EPTYPE_INTERRUPT, USB_EPC_SIZE);
+        usbd_ep_config(dev, USB_CDC_SB_EP, USB_EPTYPE_INTERRUPT, USB_EPS_SIZE);
         usbd_reg_endpoint(dev, USB_CDC_RX_EP, cdc_data_xfer);
         usbd_reg_endpoint(dev, USB_CDC_TX_EP, cdc_data_xfer);
         usbd_reg_endpoint(dev, USB_CDC_SB_EP, cdc_ctrl_xfer);

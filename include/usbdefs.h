@@ -18,8 +18,13 @@
 #define USB_STRING_VENDOR "SushiBits"
 #define USB_STRING_PRODUCT "Embedded DAP042 CMSIS-DAP"
 
-#define USB_EPC_SIZE 8 // Control EP
+#define USB_EPC_SIZE 16 // Control EP
 #define USB_EPD_SIZE 64 // Data EP
+// Notification (sideband) EP. Must hold a whole SERIAL_STATE notification:
+// 8 bytes of CDC header plus the 2-byte state. Keep this separate from
+// USB_EPC_SIZE so resizing the control endpoint cannot silently truncate
+// notifications.
+#define USB_EPS_SIZE 16
 #define USB_HID_IF 0
 #define USB_HID_RX_EP (USB_EPDIR_IN | 0x01)
 #define USB_HID_TX_EP (USB_EPDIR_OUT | 0x01)
@@ -165,7 +170,10 @@ static const struct usb_config {
         .bFunctionLength        = sizeof(struct usb_cdc_acm_desc),
         .bDescriptorType        = USB_DTYPE_CS_INTERFACE,
         .bDescriptorSubType     = USB_DTYPE_CDC_ACM,
-        .bmCapabilities         = 0,
+        // D1: supports Set_Control_Line_State, Set/Get_Line_Coding and the
+        // Serial_State notification. D2: supports Send_Break. Without these a
+        // host may ignore the notifications and refuse to drive a break.
+        .bmCapabilities         = USB_CDC_CAP_LINE | USB_CDC_CAP_BRK,
     },
     .cdc_union = {
         .bFunctionLength        = sizeof(struct usb_cdc_union_desc),
@@ -179,8 +187,8 @@ static const struct usb_config {
         .bDescriptorType        = USB_DTYPE_ENDPOINT,
         .bEndpointAddress       = USB_CDC_SB_EP,
         .bmAttributes           = USB_EPTYPE_INTERRUPT,
-        .wMaxPacketSize         = USB_EPC_SIZE,
-        .bInterval              = 0xFF,
+        .wMaxPacketSize         = USB_EPS_SIZE,
+        .bInterval              = 0x1,
     }},
     .data = {
         .bLength                = sizeof(struct usb_interface_descriptor),
