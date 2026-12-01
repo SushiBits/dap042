@@ -8,6 +8,8 @@
 
 #include "usbmain.h"
 #include "usbhid.h"
+#include "usbcdc.h"
+#include "systick.h"
 #include "dap.h"
 
 #include <string.h>
@@ -63,12 +65,23 @@ void SystemInit(void) {
 }
 
 int main(void) {
+    // First, because everything that reads millis() - including the CDC break
+    // timing - is meaningless without it, and delay() would block forever
+    // waiting for a tick that never arrives.
+    systick_init();
+
     usb_init();
     dap_init();
     //dap_clock_test(6000); for (;;) __WFE();
 
     for (;;) {
-        if (rx_drdy && !tx_drdy) {
+        cdc_poll(); // pushes line-state notifications once the host has room
+
+        // Wait consumes the request atomically, so the flag cannot be re-set
+        // between the test and the clear and the request cannot be lost.
+        // Short-circuit on tx_drdy: a response is still queued, so the request
+        // must stay signalled for the next pass.
+        if (!semaphore_signalled(&tx_drdy) && semaphore_wait(&rx_drdy)) {
             if (dap_filter_request(rx_data)) {
                 memset(tx_data, 0, hid_size);
                 dap_process_request(rx_data, hid_size, tx_data, hid_size); // HID. Fixed size responses.
@@ -85,12 +98,10 @@ int main(void) {
                     dap_build_error_response(rx_data[0], tx_data, hid_size);
                 }
 
-                tx_drdy = true;
-                rx_drdy = false;
+                semaphore_signal(&tx_drdy);
                 hid_data_tx();
                 hid_data_rx();
             } else {
-                rx_drdy = false;
                 hid_data_rx();
             }
         } else {

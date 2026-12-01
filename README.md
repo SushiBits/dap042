@@ -24,6 +24,9 @@ Working:
 - USB composite device, CMSIS-DAP v2 HID transport (64-byte reports)
 - SWD and JTAG, 1 kHz to 3 MHz
 - Flash programming and verification through OpenOCD
+- CDC-ACM virtual serial port on USART2, with `SERIAL_STATE` error
+  notifications, Send_Break, and a 1200-baud touch that pulses nRESET (see
+  [Serial port](#serial-port))
 
 `main` clocks USB from the PLL. This branch (`usb-hsi48-sof-trim`) runs USB
 from HSI48 with CRS trimming against the host's SOF frames instead, leaving the
@@ -32,15 +35,14 @@ PLL to SYSCLK and everything else. It has not been run on hardware yet; see
 
 Not implemented yet:
 
-- CDC-ACM virtual serial port. The function enumerates and answers the class
-  requests, but no UART backend is attached.
 - Recovery from a wedged command. A DAP command that never returns leaves the
   probe enumerating but mute, and the only way out is a replug. The protocol
   layer no longer trusts host-supplied timing parameters (see
   [Byte-level protocol notes](#byte-level-protocol-notes)), but a watchdog is
-  deferred until the CDC part lands - the idle loop sleeps so deeply that a
-  naive IWDG would reset a healthy suspended probe, so this needs a proper wake
-  source rather than a kick in the main loop.
+  still deferred: the idle loop drops into `__WFE()` and a naive IWDG would
+  reset a healthy suspended probe. SysTick now ticks at 1 kHz, so there is a
+  wake source to kick from, but the timeout has to distinguish "idle" from
+  "stuck in a bit-banged transfer" first.
 - `DAP_TransferBlock` is limited to the 64-byte report (15 words read, 14
   write). Batching across packets is not implemented.
 - `DAP_JTAG_IDCODE` returns garbage on multi-TAP chains; hosts use
@@ -106,11 +108,42 @@ What this buys and what it costs:
 - **Trimming can stay on permanently.** While the bus is suspended no SOF
   arrives, so the CRS simply holds its last correction; nothing has to stop or
   restart it around enumeration, suspend or resume.
-- **The clock domains are independent.** The PLL can be reconfigured for the
-  CDC work, or SYSCLK changed, without disturbing a live USB link.
+- **The clock domains are independent.** The PLL can be reconfigured, or
+  SYSCLK changed, without disturbing a live USB link - which is the property
+  that mattered when the CDC work landed.
 - **Timing calibration is unaffected.** `SystemCoreClock` is still 48 MHz, so
   SysTick, `delay_ms()` and the measured `DAP_CONFIG_DELAY_CONSTANT` /
   `DAP_CONFIG_FAST_CLOCK` values carry over unchanged.
+
+## Serial port
+
+The CDC-ACM function is the target's console, carried on USART2:
+
+| | |
+|---|---|
+| PA2 | USART2_TX, probe to target |
+| PA3 | USART2_RX, target to probe |
+| PA1 | output mirroring the host's RTS, active low |
+| PA0 | USART2_CTS, input with pull-down |
+
+The F042 has no RTS alternate function, so PA1 is driven as a plain GPIO. CTS is
+not enabled by default: nCTS is active low, so a floating pin reads as asserted
+and stalls the transmitter forever, and nothing here consumes flow control. Set
+`CDC_USE_CTS=1` to enable it - the pull-down is what makes that safe.
+
+Line coding is honoured, including 7-bit data and the parity types the USART
+cannot generate (MARK and SPACE are emulated by rewriting the bit in software).
+Framing, parity, noise and overrun errors are latched in the ISR and reported to
+the host through `SERIAL_STATE`; they cannot be recovered afterwards because
+reading RDR clears them.
+
+Send_Break holds the line low by taking TX off the USART and driving the pin as
+a GPIO. A break character carries a stop bit, so repeated `SBKRQ` would leave a
+high gap in the middle of the break.
+
+A host that asserts DTR while set to 1200 baud pulses nRESET for 100 ms, the
+same way Arduino boards are reset. That gives the probe a way to reset the
+target with no button and no SWD traffic.
 
 ## Building
 
@@ -141,8 +174,8 @@ make MEMORY_LD=stm32f042x6
 
 ### Size budget
 
-The current image is about 13.0 KiB of the production part's 16 KiB. If space
-gets tight, in order of value:
+The current image is about 14.8 KiB of the production part's 16 KiB, with the
+CDC function and the UART backend in. If space gets tight, in order of value:
 
 1. `make OPTFLAGS="-Os -g3"` - roughly 800 bytes, no behaviour change.
 2. `-flto` (same as free-dap's own makefiles) - a few hundred more.
@@ -174,21 +207,29 @@ openocd -f interface/cmsis-dap.cfg \
 
 ## Architecture
 
-Three layers, and it matters which one owns a bug:
+The layers are separate for a reason, and it matters which one owns a bug:
 
 | layer | files | responsibility |
 |---|---|---|
 | protocol | `src/dap.c`, `include/dap.h` | CMSIS-DAP command dispatch, SWJ timing. Vendored from [free-dap](https://github.com/ataradov/free-dap). |
 | USB | `contrib/libusb_stm32` | enumeration, HID and CDC endpoints. |
+| CDC | `src/usbcdc.c`, `include/usbcdc.h`, `include/usbdefs.h` | USART2 backend, class requests, notifications, break and reset timing. |
+| support | `src/ringbuf.c`, `src/semaphore.c`, `src/systick.c` | the byte queue, the cross-context flags, and the 1 ms time base. |
 | board glue | `src/main.c`, `src/usbmain.c`, `src/usbhid.c`, `include/dap_config.h` | pin and clock setup, the request/response hand-off. |
 
 **The protocol never runs in interrupt context.** `USB_IRQHandler` only moves
 bytes through `usbd_poll()`; the main loop calls `dap_process_request()`.
 Bit-banging SWD with `DAP_CONFIG_DELAY` in the path takes milliseconds, which
 would starve USB if it ran inside the ISR. Buffers are handed over with
-`volatile` flags and PRIMASK guards, one request in flight at a time: the
-receive endpoint stays NAK until the previous response is queued, and the host
-retries.
+`semaphore_t` flags, one request in flight at a time: the receive endpoint stays
+NAK until the previous response is queued, and the host retries. Taking the
+semaphore is a PRIMASK test-and-clear, which is the only test-and-set the
+Cortex-M0 has - there is no `LDREX`/`STREX` and no `BASEPRI`, so critical
+sections are all-or-nothing.
+
+Nothing here calls `NVIC_SetPriority`, so USB and USART2 sit at priority 0 and
+cannot preempt each other. Several invariants depend on that, and SysTick runs
+below both.
 
 `DAP_CONFIG_*` in `include/dap_config.h` is the whole hardware seam - pins,
 initialisation, and the timing constants below.

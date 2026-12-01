@@ -9,6 +9,7 @@
 
 #include "stm32f0xx.h"
 #include "usb.h"
+#include "semaphore.h"
 #include <stdbool.h>
 #include <sys/cdefs.h>
 
@@ -16,7 +17,7 @@ __BEGIN_DECLS
 
 extern const size_t hid_size;
 extern uint8_t rx_data[], tx_data[];
-extern volatile bool rx_drdy, tx_drdy;
+extern semaphore_t rx_drdy, tx_drdy;
 
 void hid_init(void);
 void hid_deinit(void);
